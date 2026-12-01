@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Becak Rush — Sudirman 17:40</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #14101c; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  #wrap { position: relative; width: min(960px, 100vw); }
+  canvas { display: block; width: 100%; background: #2b2b3a; touch-action: none; }
+  #hint { color: #cfc4d8; text-align: center; font-size: 14px; padding: 8px 4px 0; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+  <div id="hint">← → / A D untuk pindah jalur &nbsp;·&nbsp; sentuh kiri / kanan layar &nbsp;·&nbsp; R untuk main lagi &nbsp;·&nbsp; lewati 41 angkot sampai Blok M</div>
+</div>
+<script>
+"use strict";
+/* Becak Rush — Sudirman 17:40.
+   One prompt, one file: a becak driver weaves through Jakarta rush-hour
+   traffic on Jalan Sudirman at 17:40, dodging 41 angkot and potholes to
+   collect rupiah coins. Dodge all 41 angkot and you reach Blok M.
+   Arrow keys / A D / touch steer. R restarts. ?auto=1 lets the becak
+   steer itself (used to film the game for the bounty video). */
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 960, H = 540;
+const LANES = [300, 480, 660];          // lane centre x
+const GOAL_ANGKOT = 41;                 // the one concrete number
+const PARAMS = new URLSearchParams(location.search);
+const AUTO = PARAMS.has("auto");
+/* Seeded traffic (?seed=N) so a filmed run is reproducible; unseeded play
+   stays random. mulberry32, tiny and dependency-free. */
+const SEED = PARAMS.has("seed") ? (+PARAMS.get("seed") >>> 0) : null;
+let _s = SEED === null ? 0 : SEED;
+function rnd() {
+  if (SEED === null) return Math.random();
+  _s = (_s + 0x6D2B79F5) >>> 0;
+  let t = _s;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
+const state = {
+  mode: "title",      // title | play | over | win
+  lane: 1,            // 0,1,2
+  x: LANES[1], y: 440,
+  speed: 3.2,
+  dist: 0, coins: 0, dodged: 0,
+  spawnIn: 40, coinIn: 90,
+  obs: [],            // {lane, y, kind: 'angkot'|'pothole', w, h, passed, route}
+  pickups: [],        // {lane, y, got}
+  t: 0, flash: 0,
+};
+const ROUTES = ["M24", "S03", "D02", "M44", "K15", "S07"];
+
+function reset() {
+  state.mode = "play"; state.lane = 1; state.x = LANES[1];
+  state.speed = 3.2; state.dist = 0; state.coins = 0; state.dodged = 0;
+  state.spawnIn = 40; state.coinIn = 90; state.obs = []; state.pickups = [];
+  state.t = 0; state.flash = 0;
+}
+function laneOf(x) { return LANES.reduce((b, lx, i) => Math.abs(lx - x) < Math.abs(LANES[b] - x) ? i : b, 0); }
+
+/* Traffic comes in waves of one or two vehicles, never all three lanes at
+   once, so a free lane always exists: the game stays fair at rush hour. */
+function spawnWave() {
+  const lanes = [0, 1, 2].sort(() => rnd() - 0.5);
+  const n = rnd() < 0.55 ? 1 : 2;
+  for (let i = 0; i < n; i++) {
+    const lane = lanes[i];
+    const kind = rnd() < 0.62 ? "angkot" : "pothole";
+    state.obs.push({ lane, y: -90, kind, w: kind === "angkot" ? 120 : 84,
+      h: kind === "angkot" ? 92 : 34, passed: false,
+      route: ROUTES[(rnd() * ROUTES.length) | 0] });
+  }
+}
+function spawnCoin() {
+  const lane = (rnd() * 3) | 0;
+  state.pickups.push({ lane, y: -30, got: false });
+}
+
+/* Autopilot: per lane, how many frames until the nearest vehicle enters the
+   collision band around the becak. Stay while the road ahead is clear for
+   1.25 s; otherwise switch to a lane whose threat is at least 0.5 s later.
+   Lane changes are quick, so a switch made on this math lands in time. */
+function threat(lane) {
+  let t = Infinity;
+  for (const o of state.obs) {
+    if (o.lane !== lane) continue;
+    const dy = state.y - o.y;
+    const band = o.h / 2 + 30;
+    if (dy < -band) continue;             // already passed below the becak
+    if (dy < band) return 0;              // inside the band now: blocked
+    t = Math.min(t, (dy - band) / state.speed);
+  }
+  return t; // frames until it enters the band
+}
+function autoSteer() {
+  const cur = threat(state.lane);
+  if (cur > 40) return;                   // 0.67 s of clear road: stay put
+  let best = state.lane, bestT = cur;
+  // Adjacent lanes first.
+  for (const l of [state.lane - 1, state.lane + 1]) {
+    if (l < 0 || l > 2) continue;
+    const t = threat(l);
+    if (t > bestT + 30) { bestT = t; best = l; }
+  }
+  // A two-lane jump is allowed only when the middle lane is clear of the
+  // collision band with margin: crossing it while a vehicle sits in the
+  // band kills the becak mid-crossing (the t=808 death).
+  const far = state.lane === 0 ? 2 : state.lane === 2 ? 0 : -1;
+  if (far >= 0) {
+    const mid = 1;
+    let midClear = true;
+    for (const o of state.obs) {
+      if (o.lane === mid && Math.abs(state.y - o.y) < o.h / 2 + 80) { midClear = false; break; }
+    }
+    if (midClear) {
+      const t = threat(far);
+      if (t > bestT + 30) { bestT = t; best = far; }
+    }
+  }
+  if (best !== state.lane) state.lane = best;
+}
+
+function step() {
+  if (state.mode !== "play") return;
+  state.t++;
+  if (AUTO && state.t % 2 === 0) autoSteer();
+  // smooth lane movement
+  const tx = LANES[state.lane];
+  state.x += (tx - state.x) * 0.45;
+  state.speed = Math.min(7.5, 3.2 + state.dist / 9000);
+  state.dist += state.speed;
+  if (--state.spawnIn <= 0) { spawnWave(); state.spawnIn = 55 + ((rnd() * 30) | 0); }
+  if (--state.coinIn <= 0) { spawnCoin(); state.coinIn = 110 + ((rnd() * 90) | 0); }
+  for (const o of state.obs) {
+    o.y += state.speed;
+    if (!o.passed && o.y > state.y + 60) {
+      o.passed = true;
+      if (o.kind === "angkot") {
+        state.dodged++;
+        if (state.dodged >= GOAL_ANGKOT) { state.mode = "win"; return; }
+      }
+    }
+  }
+  for (const p of state.pickups) {
+    p.y += state.speed;
+    if (!p.got && Math.abs(p.y - state.y) < 46 && laneOf(state.x) === p.lane) {
+      p.got = true; state.coins++;
+    }
+  }
+  state.obs = state.obs.filter(o => o.y < H + 120);
+  state.pickups = state.pickups.filter(p => p.y < H + 40 && !p.got);
+  // collisions use real x-distance, so slipping between two vehicles counts
+  for (const o of state.obs) {
+    const ox = LANES[o.lane];
+    if (Math.abs(ox - state.x) < o.w / 2 + 26 && Math.abs(o.y - state.y) < o.h / 2 + 30) {
+      state.mode = "over"; state.flash = 14; return;
+    }
+  }
+}
+
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+function drawRoad() {
+  ctx.fillStyle = "#23232f"; ctx.fillRect(0, 0, W, H);
+  // sidewalks + buildings
+  ctx.fillStyle = "#3a3040"; ctx.fillRect(0, 0, 220, H); ctx.fillRect(740, 0, 220, H);
+  ctx.fillStyle = "#4a3f52";
+  for (let i = 0; i < 6; i++) {
+    ctx.fillRect(18, 20 + i * 92, 184, 64);
+    ctx.fillRect(758, 20 + i * 92, 184, 64);
+  }
+  ctx.fillStyle = "#ffd23e";
+  for (let i = 0; i < 6; i++) { ctx.fillRect(30, 34 + i * 92, 26, 18); ctx.fillRect(770, 34 + i * 92, 26, 18); }
+  // lane dashes scrolling with speed
+  ctx.fillStyle = "#e8e4da";
+  const off = (state.dist * 1.0) % 64;
+  for (let y = -64 + off; y < H; y += 64) {
+    ctx.fillRect(398, y, 6, 34); ctx.fillRect(578, y, 6, 34);
+  }
+  ctx.fillStyle = "#c94f6d";
+  ctx.fillRect(220, 0, 4, H); ctx.fillRect(736, 0, 4, H);
+}
+
+function drawAngkot(o) {
+  const x = LANES[o.lane] - o.w / 2, y = o.y - o.h / 2;
+  ctx.fillStyle = "#0f7a5c"; rr(x, y, o.w, o.h, 14); ctx.fill();
+  ctx.fillStyle = "#12a178"; rr(x + 6, y + 6, o.w - 12, 30, 8); ctx.fill();
+  ctx.fillStyle = "#dff5ea"; ctx.font = "bold 20px system-ui, sans-serif";
+  ctx.textAlign = "center"; ctx.fillText(o.route, LANES[o.lane], y + 28);
+  ctx.fillStyle = "#ffe9a8"; ctx.fillRect(x + 10, y + o.h - 22, 22, 12); ctx.fillRect(x + o.w - 32, y + o.h - 22, 22, 12);
+  ctx.fillStyle = "#123b2c"; ctx.font = "bold 13px system-ui, sans-serif";
+  ctx.fillText("ANGKOT", LANES[o.lane], y + o.h - 30);
+}
+function drawPothole(o) {
+  const x = LANES[o.lane], y = o.y;
+  ctx.fillStyle = "#0c0c12";
+  ctx.beginPath(); ctx.ellipse(x, y, o.w / 2, o.h / 2, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#5a4a3a"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.ellipse(x, y, o.w / 2 + 4, o.h / 2 + 3, 0, 0, Math.PI * 2); ctx.stroke();
+}
+function drawCoin(p) {
+  const x = LANES[p.lane], y = p.y;
+  ctx.fillStyle = "#ffb400"; ctx.beginPath(); ctx.arc(x, y, 17, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#8a5a00"; ctx.font = "bold 13px system-ui, sans-serif";
+  ctx.textAlign = "center"; ctx.fillText("Rp", x, y + 5);
+}
+function drawBecak() {
+  const x = state.x, y = state.y;
+  ctx.save(); ctx.translate(x, y);
+  // wheels
+  ctx.fillStyle = "#111"; ctx.beginPath(); ctx.arc(-34, 26, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(34, 26, 15, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#ddd"; ctx.beginPath(); ctx.arc(-34, 26, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(34, 26, 6, 0, Math.PI * 2); ctx.fill();
+  // yellow canopy
+  ctx.fillStyle = "#ffcf3d"; rr(-40, -38, 80, 44, 16); ctx.fill();
+  ctx.fillStyle = "#e8a90c"; rr(-40, -38, 80, 12, 8); ctx.fill();
+  // driver + passenger
+  ctx.fillStyle = "#ff8c42"; ctx.beginPath(); ctx.arc(0, -18, 13, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#2f6fb2"; rr(-16, -8, 32, 22, 8); ctx.fill();
+  // front wheel + handlebar
+  ctx.fillStyle = "#111"; ctx.beginPath(); ctx.arc(0, 44, 13, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#999"; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(-14, 6); ctx.lineTo(0, 40); ctx.moveTo(14, 6); ctx.lineTo(0, 40); ctx.stroke();
+  ctx.restore();
+}
+
+function drawHUD() {
+  ctx.fillStyle = "rgba(10,8,14,0.72)"; rr(16, 14, 420, 64, 12); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.textAlign = "left"; ctx.font = "bold 22px system-ui, sans-serif";
+  ctx.fillText("JALAN SUDIRMAN · 17:40 WIB", 32, 42);
+  ctx.fillStyle = "#ffd23e"; ctx.font = "bold 19px system-ui, sans-serif";
+  ctx.fillText("ANGKOT " + state.dodged + "/" + GOAL_ANGKOT + "   ·   Rp " + (state.coins * 1000), 32, 68);
+  // progress bar to Blok M
+  ctx.fillStyle = "rgba(255,255,255,0.25)"; rr(470, 26, 300, 14, 7); ctx.fill();
+  ctx.fillStyle = "#3ddc84"; rr(470, 26, 300 * Math.min(1, state.dodged / GOAL_ANGKOT), 14, 7); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.font = "bold 17px system-ui, sans-serif";
+  ctx.fillText("→ BLOK M", 782, 40);
+  if (AUTO) { ctx.fillStyle = "#9d8cff"; ctx.font = "bold 15px system-ui, sans-serif"; ctx.fillText("AUTO", 856, 70); }
+}
+
+function drawTitle() {
+  ctx.fillStyle = "rgba(10,8,14,0.66)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffd23e"; ctx.font = "bold 64px system-ui, sans-serif";
+  ctx.fillText("BECAK RUSH", W / 2, 150);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 26px system-ui, sans-serif";
+  ctx.fillText("Sudirman 17:40 — lewati 41 angkot sampai Blok M", W / 2, 200);
+  ctx.fillStyle = "#cfc4d8"; ctx.font = "20px system-ui, sans-serif";
+  ctx.fillText("Satu prompt. Satu becak. Macet Jakarta.", W / 2, 250);
+  ctx.fillStyle = "#3ddc84"; ctx.font = "bold 26px system-ui, sans-serif";
+  ctx.fillText("Tekan SPASI / klik untuk main", W / 2, 330);
+  ctx.fillStyle = "#9d8cff"; ctx.font = "19px system-ui, sans-serif";
+  ctx.fillText("← → pindah jalur · kumpulkan koin Rp · hindari lubang", W / 2, 380);
+}
+
+function drawEnd(win) {
+  ctx.fillStyle = win ? "rgba(8,40,22,0.78)" : "rgba(60,8,16,0.78)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  if (win) {
+    ctx.fillStyle = "#3ddc84"; ctx.font = "bold 58px system-ui, sans-serif";
+    ctx.fillText("SAMPAI BLOK M!", W / 2, 220);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 28px system-ui, sans-serif";
+    ctx.fillText("41 angkot dilewati · " + state.coins + " koin Rp · 17:40 WIB", W / 2, 280);
+  } else {
+    ctx.fillStyle = "#ff5d73"; ctx.font = "bold 58px system-ui, sans-serif";
+    ctx.fillText("KEJEGAL ANGKOT!", W / 2, 220);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 28px system-ui, sans-serif";
+    ctx.fillText("Angkot " + state.dodged + "/41 · " + state.coins + " koin Rp — tekan R", W / 2, 280);
+  }
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  drawRoad();
+  for (const p of state.pickups) drawCoin(p);
+  for (const o of state.obs) o.kind === "angkot" ? drawAngkot(o) : drawPothole(o);
+  if (state.mode === "play" || state.mode === "over" || state.mode === "win") drawBecak();
+  if (state.mode !== "title") drawHUD();
+  if (state.mode === "title") drawTitle();
+  if (state.mode === "over") drawEnd(false);
+  if (state.mode === "win") drawEnd(true);
+  if (state.flash > 0) { state.flash--; ctx.fillStyle = "rgba(255,60,60,0.25)"; ctx.fillRect(0, 0, W, H); }
+}
+
+function loop() { step(); draw(); requestAnimationFrame(loop); }
+
+function move(d) {
+  if (state.mode !== "play") return;
+  state.lane = Math.max(0, Math.min(2, state.lane + d));
+}
+addEventListener("keydown", e => {
+  if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") move(-1);
+  if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") move(1);
+  if (e.key === " " || e.key === "Enter") { if (state.mode === "title") reset(); }
+  if (e.key === "r" || e.key === "R") reset();
+});
+cv.addEventListener("pointerdown", e => {
+  const r = cv.getBoundingClientRect();
+  const px = (e.clientX - r.left) / r.width * W;
+  if (state.mode === "title") { reset(); return; }
+  if (state.mode === "over" || state.mode === "win") { reset(); return; }
+  move(px < W / 2 ? -1 : 1);
+});
+if (AUTO) { reset(); document.getElementById("hint").style.display = "none"; } // autopilot starts at once, so the filmed game is already moving
+loop();
+</script>
+</body>
+</html>
